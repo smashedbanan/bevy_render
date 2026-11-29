@@ -28,9 +28,9 @@ unmarked. Licensed as upstream: MIT or Apache-2.0 (`LICENSE-MIT`,
 
 ## Backports from upstream main
 
-A commit from bevyengine/bevy `main` after the 0.20 branch, applied whole to this crate with
-`git format-patch --relative=crates/bevy_render` and `git am`, its upstream author kept. It needed
-no change to apply or build on 0.20.1.
+Commits from bevyengine/bevy `main` after the 0.20 branch, each applied to this crate with
+`git format-patch --relative=crates/bevy_render` and `git am`, its upstream author kept. None
+needed a change to apply or build on 0.20.1.
 
 - bevyengine/bevy#25816 (`7c82c4c2`): `DirtySpecializations` finds last frame's pending
   specialisations and queueings by main entity among this frame's visible entities. 0.20.1 kept
@@ -38,3 +38,6 @@ no change to apply or build on 0.20.1.
   it stayed visible, as adding a component that requires `SyncToRenderWorld` does, lost its
   pending specialisation. Queueing now drops a pending mesh that is no longer visible, as
   specialisation already did. smashedbanan/bevy_pbr carries the related bevyengine/bevy#25815.
+- bevyengine/bevy#26473 (`ea068131`, its `maths.wesl` half): `pow5`, a `pow(x, 5.0)` that takes a
+  negative `x`, which smashedbanan/bevy_pbr's Schlick Fresnel calls; the rest of the commit is
+  there.
