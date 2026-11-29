@@ -33,6 +33,13 @@ unmarked. Licensed as upstream: MIT or Apache-2.0 (`LICENSE-MIT`,
   ExtractMeMaybe pull request for
   [#919](https://github.com/smashedbanan/ExtractMeMaybe/issues/919) that pins this commit has the
   measurements.
+- `MeshAllocator` keeps every allocated mesh's `MeshSlabs` in a table by mesh
+  (`slabs_by_mesh`), updated where `free_meshes` and `allocate_meshes` change `key_to_slab`.
+  `mesh_slabs` and the metadata, vertex, index and morph target slices read it: one lookup a
+  mesh, where `key_to_slab` takes one a mesh and element class, four for `mesh_slabs`. The sorted
+  batching above and the draws (`SetMeshBindGroup`, `DrawMesh`) look meshes up for every item
+  every frame; on Streets these lookups were about 6.7 ms of CPU a frame, two thirds of it in
+  `mesh_slabs`. In debug builds `mesh_slabs` asserts the table agrees with `key_to_slab`.
 - `.cargo-ok` is not tracked. The first commit carried it from the unpacked package, but it is not
   part of the published crate: it is cargo's mark of a finished unpack, which cargo writes into its
   own checkout of this repo.

@@ -12,6 +12,7 @@ use bevy_ecs::{
 };
 use bevy_log::warn;
 use bevy_mesh::Indices;
+use bevy_platform::collections::HashMap;
 use bevy_shape::{Aabb2d, BoundingVolume};
 use glam::Vec4;
 use wgpu::{BufferUsages, DownlevelFlags, COPY_BUFFER_ALIGNMENT};
@@ -56,6 +57,12 @@ pub struct MeshAllocator {
     /// WebGL 2. On this platform, we must give each vertex array its own
     /// buffer, because we can't adjust the first vertex when we perform a draw.
     general_vertex_slabs_supported: bool,
+
+    /// emm: the slabs of every allocated mesh, kept in step with `key_to_slab` by
+    /// [`Self::free_meshes`] and [`Self::allocate_meshes`], so that [`Self::mesh_slabs`] and the
+    /// buffer slices are one lookup a mesh. `key_to_slab` takes one a mesh and element class, and
+    /// a frame's draws and sorted batching look meshes up tens of thousands of times.
+    slabs_by_mesh: HashMap<AssetId<Mesh>, MeshSlabs>,
 }
 
 /// Tunable parameters that customize the behavior of the allocator.
@@ -240,6 +247,7 @@ impl FromWorld for MeshAllocator {
         Self {
             slab_allocator,
             general_vertex_slabs_supported,
+            slabs_by_mesh: HashMap::default(),
         }
     }
 }
@@ -278,7 +286,7 @@ impl MeshAllocator {
     pub fn mesh_metadata_slice(&self, mesh_id: &AssetId<Mesh>) -> Option<MeshBufferSlice<'_>> {
         self.slab_allocation_slice(
             &MeshAllocationKey::new(*mesh_id, ElementClass::Metadata),
-            *self.mesh_id_to_metadata_slab(mesh_id)?,
+            self.mesh_slabs(mesh_id)?.metadata_slab_id?,
         )
     }
 
@@ -309,7 +317,7 @@ impl MeshAllocator {
     pub fn mesh_vertex_slice(&self, mesh_id: &AssetId<Mesh>) -> Option<MeshBufferSlice<'_>> {
         self.slab_allocation_slice(
             &MeshAllocationKey::new(*mesh_id, ElementClass::Vertex),
-            *self.mesh_id_to_vertex_slab(mesh_id)?,
+            self.mesh_slabs(mesh_id)?.vertex_slab_id,
         )
     }
 
@@ -320,7 +328,7 @@ impl MeshAllocator {
     pub fn mesh_index_slice(&self, mesh_id: &AssetId<Mesh>) -> Option<MeshBufferSlice<'_>> {
         self.slab_allocation_slice(
             &MeshAllocationKey::new(*mesh_id, ElementClass::Index),
-            *self.mesh_id_to_index_slab(mesh_id)?,
+            self.mesh_slabs(mesh_id)?.index_slab_id?,
         )
     }
 
@@ -332,7 +340,7 @@ impl MeshAllocator {
     pub fn mesh_morph_target_slice(&self, mesh_id: &AssetId<Mesh>) -> Option<MeshBufferSlice<'_>> {
         self.slab_allocation_slice(
             &MeshAllocationKey::new(*mesh_id, ElementClass::MorphTarget),
-            *self.mesh_id_to_morph_target_slab(mesh_id)?,
+            self.mesh_slabs(mesh_id)?.morph_target_slab_id?,
         )
     }
 
@@ -343,6 +351,14 @@ impl MeshAllocator {
     /// index buffer, the corresponding element in the returned tuple will be
     /// None.
     pub fn mesh_slabs(&self, mesh_id: &AssetId<Mesh>) -> Option<MeshSlabs> {
+        // emm: one lookup, in the per-mesh table.
+        let slabs = self.slabs_by_mesh.get(mesh_id).copied();
+        debug_assert_eq!(slabs, self.mesh_slabs_by_key(mesh_id));
+        slabs
+    }
+
+    /// emm: [`Self::mesh_slabs`] from `key_to_slab`, a lookup an element class.
+    fn mesh_slabs_by_key(&self, mesh_id: &AssetId<Mesh>) -> Option<MeshSlabs> {
         Some(MeshSlabs {
             vertex_slab_id: self.mesh_id_to_vertex_slab(mesh_id).cloned()?,
             index_slab_id: self.mesh_id_to_index_slab(mesh_id).cloned(),
@@ -497,6 +513,13 @@ impl MeshAllocator {
         // Perform growth.
         allocation_stage.commit(render_device, render_queue);
 
+        // emm: every extracted mesh's slabs are final now.
+        for (mesh_id, _) in &extracted_meshes.extracted {
+            if let Some(slabs) = self.mesh_slabs_by_key(mesh_id) {
+                self.slabs_by_mesh.insert(*mesh_id, slabs);
+            }
+        }
+
         // Copy new mesh data in.
         for (mesh_id, mesh) in &extracted_meshes.extracted {
             let vertex_buffer_size = mesh.get_vertex_buffer_size() as u64;
@@ -644,6 +667,8 @@ impl MeshAllocator {
             .chain(extracted_meshes.added.iter());
 
         for mesh_id in meshes_to_free {
+            // emm: the per-mesh entry goes with the allocations.
+            self.slabs_by_mesh.remove(mesh_id);
             deallocation_stage.free(&MeshAllocationKey::new(*mesh_id, ElementClass::Metadata));
             deallocation_stage.free(&MeshAllocationKey::new(*mesh_id, ElementClass::Vertex));
             deallocation_stage.free(&MeshAllocationKey::new(*mesh_id, ElementClass::Index));
@@ -792,6 +817,7 @@ mod tests {
         MeshAllocator {
             slab_allocator: SlabAllocator::new(),
             general_vertex_slabs_supported,
+            slabs_by_mesh: HashMap::default(),
         }
     }
 
@@ -1064,6 +1090,55 @@ mod tests {
             "the slab the mesh moved out of was not reclaimed"
         );
         assert!(mesh_allocator.mesh_vertex_slice(&mesh_id).is_some());
+    }
+
+    // emm: the per-mesh slab table follows `key_to_slab` through an allocation, a re-extraction
+    // into a slab of another layout, and a removal.
+    #[test]
+    fn mesh_slabs_follow_allocation_reextraction_and_removal() {
+        let (render_device, render_queue) = create_dummy_device();
+        let settings = MeshAllocatorSettings::default();
+        let mut mesh_vertex_buffer_layouts = MeshVertexBufferLayouts::default();
+        let mut mesh_allocator = mesh_allocator(true);
+        let mesh_id = mesh_id(1);
+        let vertex_slab = |mesh_allocator: &MeshAllocator| {
+            mesh_allocator.key_to_slab[&MeshAllocationKey::new(mesh_id, ElementClass::Vertex)]
+        };
+
+        let extracted_meshes = extracted_mesh(mesh_id, full_mesh());
+        mesh_allocator.free_meshes(&extracted_meshes);
+        mesh_allocator.allocate_meshes(
+            &settings,
+            &extracted_meshes,
+            &mut mesh_vertex_buffer_layouts,
+            &render_device,
+            &render_queue,
+        );
+        let slabs = mesh_allocator.mesh_slabs(&mesh_id).expect("allocated");
+        assert_eq!(Some(slabs), mesh_allocator.mesh_slabs_by_key(&mesh_id));
+        assert_eq!(slabs.vertex_slab_id, vertex_slab(&mesh_allocator));
+        assert!(slabs.index_slab_id.is_some());
+        assert!(mesh_allocator.mesh_index_slice(&mesh_id).is_some());
+
+        let extracted_meshes = extracted_mesh(mesh_id, wider_vertex_mesh());
+        mesh_allocator.free_meshes(&extracted_meshes);
+        mesh_allocator.allocate_meshes(
+            &settings,
+            &extracted_meshes,
+            &mut mesh_vertex_buffer_layouts,
+            &render_device,
+            &render_queue,
+        );
+        let moved = mesh_allocator.mesh_slabs(&mesh_id).expect("re-extracted");
+        assert_ne!(moved.vertex_slab_id, slabs.vertex_slab_id);
+        assert_eq!(moved.vertex_slab_id, vertex_slab(&mesh_allocator));
+        assert_eq!(Some(moved), mesh_allocator.mesh_slabs_by_key(&mesh_id));
+
+        let mut removed = ExtractedAssets::<RenderMesh>::default();
+        removed.removed.insert(mesh_id);
+        mesh_allocator.free_meshes(&removed);
+        assert_eq!(mesh_allocator.mesh_slabs(&mesh_id), None);
+        assert!(mesh_allocator.mesh_vertex_slice(&mesh_id).is_none());
     }
 
     /// One frame-loop scenario for [`assert_steady_state`].
