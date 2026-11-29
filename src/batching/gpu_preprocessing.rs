@@ -16,7 +16,7 @@ use bevy_ecs::{
     query::{Has, With},
     resource::Resource,
     schedule::IntoScheduleConfigs as _,
-    system::{Query, Res, ResMut, StaticSystemParam},
+    system::{Query, Res, ResMut, StaticSystemParam, SystemParamItem},
     world::{FromWorld, World},
 };
 use bevy_encase_derive::ShaderType;
@@ -27,6 +27,7 @@ use bevy_tasks::ComputeTaskPool;
 use bevy_utils::{default, TypeIdHashMap};
 use bytemuck::{Pod, Zeroable};
 use encase::{internal::WriteInto, ShaderSize};
+use indexmap::IndexMap;
 use nonmax::NonMaxU32;
 use static_assertions::assert_eq_size;
 use wgpu::{BindingResource, BufferUsages, DownlevelFlags, Features};
@@ -1844,6 +1845,38 @@ pub fn delete_old_work_item_buffers<GFBD>(
     }
 }
 
+/// emm: items a task looks up for [`batch_and_prepare_sorted_render_phase`]; a phase of fewer
+/// than two chunks' worth is looked up on the system's own thread.
+const SORTED_LOOKUP_CHUNK: usize = 512;
+
+/// emm: `lookup` of every item of a sorted phase, in item order. Each lookup is a few cache misses
+/// into big hash maps (the mesh instances, and the mesh allocator's slabs four times over), and a
+/// big transparent phase spent most of [`batch_and_prepare_sorted_render_phase`] waiting on them
+/// one at a time, so a phase of two chunks or more is looked up in chunks on the compute pool.
+fn look_up_sorted<K: Sync, V: Sync, S: Sync, T: Send + 'static>(
+    items: &IndexMap<K, V, S>,
+    lookup: impl Fn(&V) -> T + Sync,
+) -> Vec<T> {
+    let n = items.len();
+    if n < 2 * SORTED_LOOKUP_CHUNK {
+        return items.values().map(lookup).collect();
+    }
+    let lookup = &lookup;
+    ComputeTaskPool::get()
+        .scope(|scope| {
+            for start in (0..n).step_by(SORTED_LOOKUP_CHUNK) {
+                let range = start..(start + SORTED_LOOKUP_CHUNK).min(n);
+                scope.spawn(async move {
+                    let chunk = items.get_range(range).expect("a range within the phase");
+                    chunk.values().map(lookup).collect::<Vec<_>>()
+                });
+            }
+        })
+        .into_iter()
+        .flatten()
+        .collect()
+}
+
 /// Batch the items in a sorted render phase, when GPU instance buffer building
 /// is in use. This means comparing metadata needed to draw each phase item and
 /// trying to combine the draws into a batch.
@@ -1860,6 +1893,10 @@ pub fn batch_and_prepare_sorted_render_phase<I, GFBD>(
 ) where
     I: CachedRenderPipelinePhaseItem + SortedPhaseItem,
     GFBD: GetFullBatchData,
+    // emm: the lookups run on the compute pool (`look_up_sorted`).
+    for<'w, 's> SystemParamItem<'w, 's, GFBD::Param>: Sync,
+    GFBD::BatchSetCompareData: Send + 'static,
+    GFBD::BatchCompareData: Send + 'static,
 {
     // We only process GPU-built batch data in this function.
     let UntypedPhaseBatchedInstanceBuffers {
@@ -1889,17 +1926,18 @@ pub fn batch_and_prepare_sorted_render_phase<I, GFBD>(
             late_non_indexed_indirect_parameters_buffer,
         );
 
+        // emm: get the index of the input data, and comparison metadata, for
+        // every entity first, in parallel.
+        let param: &SystemParamItem<GFBD::Param> = &system_param_item;
+        let lookups = look_up_sorted(&phase.items, |item| {
+            GFBD::get_index_and_compare_data(param, item.main_entity())
+        });
+
         // Walk through the list of phase items, building up batches as we go.
         let mut batch_set: Option<SortedRenderBatchSet<GFBD>> = None;
 
-        for current_index in 0..phase.items.len() {
-            // Get the index of the input data, and comparison metadata, for
-            // this entity.
-            let item = &phase.items[current_index];
-            let entity = item.main_entity();
-            let item_is_indexed = item.indexed();
-            let current_batch_input_index =
-                GFBD::get_index_and_compare_data(&system_param_item, entity);
+        for (current_index, current_batch_input_index) in lookups.into_iter().enumerate() {
+            let item_is_indexed = phase.items[current_index].indexed();
 
             // Unpack that index and metadata. Note that it's possible for index
             // and/or metadata to not be present, which signifies that this
@@ -3225,5 +3263,19 @@ mod tests {
         );
         assert_eq!(join_contiguous(&[0..3, 3..3, 3..5, 8..8]), [0..5, 8..8]);
         assert!(join_contiguous(&[]).is_empty());
+    }
+
+    // emm: the lookups come back one per item, in item order, both on the system's own thread and
+    // in chunks on the compute pool, with a short last chunk.
+    #[test]
+    fn sorted_lookups_keep_item_order() {
+        ComputeTaskPool::get_or_init(bevy_tasks::TaskPool::default);
+        let chunk = SORTED_LOOKUP_CHUNK;
+        for n in [0, 1, 2 * chunk - 1, 5 * chunk + 7] {
+            let items: IndexMap<u32, u32> = (0..n as u32).map(|i| (i, 3 * i + 1)).collect();
+            let lookups = look_up_sorted(&items, |value| value * 2);
+            let expected: Vec<u32> = (0..n as u32).map(|i| (3 * i + 1) * 2).collect();
+            assert_eq!(lookups, expected, "{n} items");
+        }
     }
 }

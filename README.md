@@ -22,6 +22,17 @@ unmarked. Licensed as upstream: MIT or Apache-2.0 (`LICENSE-MIT`,
   batch set, so a joined job builds the same batches.
   [ExtractMeMaybe#937](https://github.com/smashedbanan/ExtractMeMaybe/issues/937) has the
   measurements.
+- `batch_and_prepare_sorted_render_phase` (GPU preprocessing) looks every item of a sorted phase
+  up first, then batches them serially in item order as before (`look_up_sorted`). A phase of
+  1,024 items or more is looked up in 512-item chunks on the `ComputeTaskPool`. Each lookup is
+  `GetFullBatchData::get_index_and_compare_data`, which for meshes is a few cache misses into big
+  hash maps (the mesh instances, and the mesh allocator's slab map four times, once an element
+  class), so a big transparent phase spent most of the system waiting on them one at a time. The
+  function and `SortedRenderPhasePlugin` now need `SystemParamItem<GFBD::Param>: Sync` and the
+  compare data `Send + 'static`. On Streets the system went from 3.98 to 1.80 ms a frame. The
+  ExtractMeMaybe pull request for
+  [#919](https://github.com/smashedbanan/ExtractMeMaybe/issues/919) that pins this commit has the
+  measurements.
 - `.cargo-ok` is not tracked. The first commit carried it from the unpacked package, but it is not
   part of the published crate: it is cargo's mark of a finished unpack, which cargo writes into its
   own checkout of this repo.

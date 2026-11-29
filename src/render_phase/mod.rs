@@ -1743,6 +1743,11 @@ impl<SPI, GFBD> Plugin for SortedRenderPhasePlugin<SPI, GFBD>
 where
     SPI: SortedPhaseItem + CachedRenderPipelinePhaseItem,
     GFBD: GetFullBatchData + Sync + Send + 'static,
+    // emm: as `gpu_preprocessing::batch_and_prepare_sorted_render_phase`, whose lookups run on the
+    // compute pool.
+    for<'w, 's> SystemParamItem<'w, 's, GFBD::Param>: Sync,
+    GFBD::BatchSetCompareData: Send + 'static,
+    GFBD::BatchCompareData: Send + 'static,
 {
     fn build(&self, app: &mut App) {
         let Some(render_app) = app.get_sub_app_mut(RenderApp) else {
