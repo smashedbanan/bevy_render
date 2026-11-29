@@ -1850,10 +1850,16 @@ pub fn delete_old_work_item_buffers<GFBD>(
 const SORTED_LOOKUP_CHUNK: usize = 512;
 
 /// emm: `lookup` of every item of a sorted phase, in item order. Each lookup is a few cache misses
-/// into big hash maps (the mesh instances, and the mesh allocator's slabs four times over), and a
-/// big transparent phase spent most of [`batch_and_prepare_sorted_render_phase`] waiting on them
-/// one at a time, so a phase of two chunks or more is looked up in chunks on the compute pool.
-fn look_up_sorted<K: Sync, V: Sync, S: Sync, T: Send + 'static>(
+/// into big hash maps (the mesh instances and the mesh allocator's per-mesh slabs), and a big
+/// transparent phase spent most of [`batch_and_prepare_sorted_render_phase`] waiting on them one
+/// at a time, so a phase of two chunks or more is looked up in chunks on the compute pool, each
+/// task writing its chunk of a list sized up front.
+///
+/// The scope waits without running the pool's other tasks (`scope_with_executor(false, ..)`):
+/// `scope`, and Bevy's `par_chunk_map_mut` on it, lets the waiting thread pick up any task, whose
+/// time then lands in this system on the render world's critical path (Streets: worst frame
+/// 3.0-4.1 ms with them, 1.7 ms without; median 1.10 vs 1.07 ms).
+fn look_up_sorted<K: Sync, V: Sync, S: Sync, T: Send + Default>(
     items: &IndexMap<K, V, S>,
     lookup: impl Fn(&V) -> T + Sync,
 ) -> Vec<T> {
@@ -1862,19 +1868,21 @@ fn look_up_sorted<K: Sync, V: Sync, S: Sync, T: Send + 'static>(
         return items.values().map(lookup).collect();
     }
     let lookup = &lookup;
-    ComputeTaskPool::get()
-        .scope(|scope| {
-            for start in (0..n).step_by(SORTED_LOOKUP_CHUNK) {
-                let range = start..(start + SORTED_LOOKUP_CHUNK).min(n);
-                scope.spawn(async move {
-                    let chunk = items.get_range(range).expect("a range within the phase");
-                    chunk.values().map(lookup).collect::<Vec<_>>()
-                });
-            }
-        })
-        .into_iter()
-        .flatten()
-        .collect()
+    let mut lookups = Vec::new();
+    lookups.resize_with(n, T::default);
+    ComputeTaskPool::get().scope_with_executor(false, None, |scope| {
+        for (chunk, out) in lookups.chunks_mut(SORTED_LOOKUP_CHUNK).enumerate() {
+            scope.spawn(async move {
+                let start = chunk * SORTED_LOOKUP_CHUNK;
+                let values =
+                    (items.get_range(start..start + out.len())).expect("a range within the phase");
+                for (slot, value) in out.iter_mut().zip(values.values()) {
+                    *slot = lookup(value);
+                }
+            });
+        }
+    });
+    lookups
 }
 
 /// Batch the items in a sorted render phase, when GPU instance buffer building
@@ -1895,8 +1903,8 @@ pub fn batch_and_prepare_sorted_render_phase<I, GFBD>(
     GFBD: GetFullBatchData,
     // emm: the lookups run on the compute pool (`look_up_sorted`).
     for<'w, 's> SystemParamItem<'w, 's, GFBD::Param>: Sync,
-    GFBD::BatchSetCompareData: Send + 'static,
-    GFBD::BatchCompareData: Send + 'static,
+    GFBD::BatchSetCompareData: Send,
+    GFBD::BatchCompareData: Send,
 {
     // We only process GPU-built batch data in this function.
     let UntypedPhaseBatchedInstanceBuffers {
@@ -3266,12 +3274,12 @@ mod tests {
     }
 
     // emm: the lookups come back one per item, in item order, both on the system's own thread and
-    // in chunks on the compute pool, with a short last chunk.
+    // in chunks on the compute pool, from exactly two full chunks to a short last chunk.
     #[test]
     fn sorted_lookups_keep_item_order() {
         ComputeTaskPool::get_or_init(bevy_tasks::TaskPool::default);
         let chunk = SORTED_LOOKUP_CHUNK;
-        for n in [0, 1, 2 * chunk - 1, 5 * chunk + 7] {
+        for n in [0, 1, 2 * chunk - 1, 2 * chunk, 5 * chunk + 7] {
             let items: IndexMap<u32, u32> = (0..n as u32).map(|i| (i, 3 * i + 1)).collect();
             let lookups = look_up_sorted(&items, |value| value * 2);
             let expected: Vec<u32> = (0..n as u32).map(|i| (3 * i + 1) * 2).collect();

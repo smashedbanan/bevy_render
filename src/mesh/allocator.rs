@@ -61,7 +61,9 @@ pub struct MeshAllocator {
     /// emm: the slabs of every allocated mesh, kept in step with `key_to_slab` by
     /// [`Self::free_meshes`] and [`Self::allocate_meshes`], so that [`Self::mesh_slabs`] and the
     /// buffer slices are one lookup a mesh. `key_to_slab` takes one a mesh and element class, and
-    /// a frame's draws and sorted batching look meshes up tens of thousands of times.
+    /// a frame's draws and sorted batching look meshes up tens of thousands of times. Allocations
+    /// staged on the slab allocator through `DerefMut` bypass it; debug builds' [`Self::mesh_slabs`]
+    /// asserts it against `key_to_slab`.
     slabs_by_mesh: HashMap<AssetId<Mesh>, MeshSlabs>,
 }
 
@@ -286,7 +288,8 @@ impl MeshAllocator {
     pub fn mesh_metadata_slice(&self, mesh_id: &AssetId<Mesh>) -> Option<MeshBufferSlice<'_>> {
         self.slab_allocation_slice(
             &MeshAllocationKey::new(*mesh_id, ElementClass::Metadata),
-            self.mesh_slabs(mesh_id)?.metadata_slab_id?,
+            // emm: the slab from the per-mesh table.
+            self.slabs_by_mesh.get(mesh_id)?.metadata_slab_id?,
         )
     }
 
@@ -317,7 +320,8 @@ impl MeshAllocator {
     pub fn mesh_vertex_slice(&self, mesh_id: &AssetId<Mesh>) -> Option<MeshBufferSlice<'_>> {
         self.slab_allocation_slice(
             &MeshAllocationKey::new(*mesh_id, ElementClass::Vertex),
-            self.mesh_slabs(mesh_id)?.vertex_slab_id,
+            // emm: the slab from the per-mesh table.
+            self.slabs_by_mesh.get(mesh_id)?.vertex_slab_id,
         )
     }
 
@@ -328,7 +332,8 @@ impl MeshAllocator {
     pub fn mesh_index_slice(&self, mesh_id: &AssetId<Mesh>) -> Option<MeshBufferSlice<'_>> {
         self.slab_allocation_slice(
             &MeshAllocationKey::new(*mesh_id, ElementClass::Index),
-            self.mesh_slabs(mesh_id)?.index_slab_id?,
+            // emm: the slab from the per-mesh table.
+            self.slabs_by_mesh.get(mesh_id)?.index_slab_id?,
         )
     }
 
@@ -340,7 +345,8 @@ impl MeshAllocator {
     pub fn mesh_morph_target_slice(&self, mesh_id: &AssetId<Mesh>) -> Option<MeshBufferSlice<'_>> {
         self.slab_allocation_slice(
             &MeshAllocationKey::new(*mesh_id, ElementClass::MorphTarget),
-            self.mesh_slabs(mesh_id)?.morph_target_slab_id?,
+            // emm: the slab from the per-mesh table.
+            self.slabs_by_mesh.get(mesh_id)?.morph_target_slab_id?,
         )
     }
 
@@ -1118,7 +1124,22 @@ mod tests {
         assert_eq!(Some(slabs), mesh_allocator.mesh_slabs_by_key(&mesh_id));
         assert_eq!(slabs.vertex_slab_id, vertex_slab(&mesh_allocator));
         assert!(slabs.index_slab_id.is_some());
-        assert!(mesh_allocator.mesh_index_slice(&mesh_id).is_some());
+        assert!(slabs.metadata_slab_id.is_some());
+        // Every slice takes its own class's slab from the table: the vertex and index arrays are
+        // as long as `full_mesh`'s, and the metadata and morph slices are there.
+        let vertex = mesh_allocator
+            .mesh_vertex_slice(&mesh_id)
+            .expect("vertices");
+        assert_eq!(vertex.range.len(), 64);
+        let index = mesh_allocator.mesh_index_slice(&mesh_id).expect("indices");
+        assert_eq!(index.range.len(), 64);
+        assert!(mesh_allocator.mesh_metadata_slice(&mesh_id).is_some());
+        #[cfg(feature = "morph")]
+        {
+            assert!(slabs.morph_target_slab_id.is_some());
+            let morph = mesh_allocator.mesh_morph_target_slice(&mesh_id);
+            assert!(morph.is_some());
+        }
 
         let extracted_meshes = extracted_mesh(mesh_id, wider_vertex_mesh());
         mesh_allocator.free_meshes(&extracted_meshes);
@@ -1133,6 +1154,38 @@ mod tests {
         assert_ne!(moved.vertex_slab_id, slabs.vertex_slab_id);
         assert_eq!(moved.vertex_slab_id, vertex_slab(&mesh_allocator));
         assert_eq!(Some(moved), mesh_allocator.mesh_slabs_by_key(&mesh_id));
+        // The wider mesh has no indices, metadata or morph targets: neither has its entry.
+        assert_eq!(moved.index_slab_id, None);
+        assert!(mesh_allocator.mesh_index_slice(&mesh_id).is_none());
+        assert!(mesh_allocator.mesh_metadata_slice(&mesh_id).is_none());
+
+        // Re-extracted with no vertices, a mesh isn't allocated and keeps no entry.
+        let empty = Mesh::new(
+            PrimitiveTopology::TriangleList,
+            RenderAssetUsages::default(),
+        );
+        let extracted_meshes = extracted_mesh(mesh_id, empty);
+        mesh_allocator.free_meshes(&extracted_meshes);
+        mesh_allocator.allocate_meshes(
+            &settings,
+            &extracted_meshes,
+            &mut mesh_vertex_buffer_layouts,
+            &render_device,
+            &render_queue,
+        );
+        assert_eq!(mesh_allocator.mesh_slabs(&mesh_id), None);
+        assert!(mesh_allocator.mesh_vertex_slice(&mesh_id).is_none());
+
+        let extracted_meshes = extracted_mesh(mesh_id, wider_vertex_mesh());
+        mesh_allocator.free_meshes(&extracted_meshes);
+        mesh_allocator.allocate_meshes(
+            &settings,
+            &extracted_meshes,
+            &mut mesh_vertex_buffer_layouts,
+            &render_device,
+            &render_queue,
+        );
+        assert!(mesh_allocator.mesh_slabs(&mesh_id).is_some());
 
         let mut removed = ExtractedAssets::<RenderMesh>::default();
         removed.removed.insert(mesh_id);

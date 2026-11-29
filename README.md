@@ -24,14 +24,18 @@ unmarked. Licensed as upstream: MIT or Apache-2.0 (`LICENSE-MIT`,
   measurements.
 - `batch_and_prepare_sorted_render_phase` (GPU preprocessing) looks every item of a sorted phase
   up first, then batches them serially in item order as before (`look_up_sorted`). A phase of
-  1,024 items or more is looked up in 512-item chunks on the `ComputeTaskPool`. Each lookup is
+  1,024 items or more is looked up in 512-item chunks on the `ComputeTaskPool`, each task writing
+  its chunk of a list sized up front, in a scope that waits without running the pool's other
+  tasks (`scope_with_executor(false, ..)`): with `scope`, or Bevy's `par_chunk_map_mut`, the
+  waiting thread ran unrelated tasks inside this system. Each lookup is
   `GetFullBatchData::get_index_and_compare_data`, which for meshes is a few cache misses into big
-  hash maps (the mesh instances, and the mesh allocator's slab map four times, once an element
-  class), so a big transparent phase spent most of the system waiting on them one at a time. The
-  function and `SortedRenderPhasePlugin` now need `SystemParamItem<GFBD::Param>: Sync` and the
-  compare data `Send + 'static`. On Streets the system went from 3.98 to 1.80 ms a frame. The
-  ExtractMeMaybe pull request for
-  [#919](https://github.com/smashedbanan/ExtractMeMaybe/issues/919) that pins this commit has the
+  hash maps (the mesh instances, and before the per-mesh table below, the mesh allocator's slab
+  map four times, once an element class), so a big transparent phase spent most of the system
+  waiting on them one at a time. The function and `SortedRenderPhasePlugin` now need
+  `SystemParamItem<GFBD::Param>: Sync` and the compare data `Send`. On Streets the system's mean
+  went from 3.98 to 1.80 ms a frame with `scope`, and its median to about 1.07 ms with this and
+  the per-mesh table.
+  [ExtractMeMaybe#1209](https://github.com/smashedbanan/ExtractMeMaybe/pull/1209) has the
   measurements.
 - `MeshAllocator` keeps every allocated mesh's `MeshSlabs` in a table by mesh
   (`slabs_by_mesh`), updated where `free_meshes` and `allocate_meshes` change `key_to_slab`.
@@ -39,7 +43,10 @@ unmarked. Licensed as upstream: MIT or Apache-2.0 (`LICENSE-MIT`,
   mesh, where `key_to_slab` takes one a mesh and element class, four for `mesh_slabs`. The sorted
   batching above and the draws (`SetMeshBindGroup`, `DrawMesh`) look meshes up for every item
   every frame; on Streets these lookups were about 6.7 ms of CPU a frame, two thirds of it in
-  `mesh_slabs`. In debug builds `mesh_slabs` asserts the table agrees with `key_to_slab`.
+  `mesh_slabs`. In debug builds `mesh_slabs` asserts the table agrees with `key_to_slab`; the
+  slices read the table directly, so that debug builds don't pay the assertion's four lookups a
+  slice. Allocations staged through `MeshAllocator`'s `DerefMut` to the slab allocator bypass the
+  table: nothing does that in Bevy or ExtractMeMaybe.
 - `.cargo-ok` is not tracked. The first commit carried it from the unpacked package, but it is not
   part of the published crate: it is cargo's mark of a finished unpack, which cargo writes into its
   own checkout of this repo.
