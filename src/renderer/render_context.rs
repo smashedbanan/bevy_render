@@ -330,8 +330,10 @@ impl Drop for RenderContext<'_, '_> {
             return;
         }
         let pool = ComputeTaskPool::get();
-        // `finish` blocks on these, which a pool of one thread could not run meanwhile.
-        if pool.thread_num() < 2 {
+        // `finish` blocks on these. Its usual caller, the exclusive `render_system`, is outside the
+        // pool, but a pool with no threads runs them only when ticked, and a `FlushCommands` on a
+        // one-thread pool's only thread would wait for itself. A panicking system submits nothing.
+        if pool.thread_num() < 2 || std::thread::panicking() {
             return;
         }
         #[cfg(feature = "trace")]
