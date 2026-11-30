@@ -17,7 +17,7 @@ use bevy_ecs::world::DeferredWorld;
 #[cfg(feature = "trace")]
 use bevy_log::info_span;
 #[cfg(not(target_arch = "wasm32"))]
-use bevy_tasks::ComputeTaskPool;
+use bevy_tasks::{ComputeTaskPool, Task, block_on};
 use core::marker::PhantomData;
 use wgpu::CommandBuffer;
 
@@ -33,6 +33,9 @@ enum PendingCommandBuffer {
         #[cfg(feature = "trace")]
         name: Cow<'static, str>,
     },
+    /// emm: an encoder being finished on the compute pool, started when its system ended.
+    #[cfg(not(target_arch = "wasm32"))]
+    Finishing(Task<CommandBuffer>),
 }
 
 wgpu_wrapper!(struct WgpuPendingCommandBuffersInner(PendingCommandBuffersInner));
@@ -118,12 +121,14 @@ fn finish_parallel(
     commands: impl Iterator<Item = PendingCommandBuffer>,
 ) -> impl Iterator<Item = CommandBuffer> {
     let mut command_buffers = Vec::with_capacity(commands.size_hint().0);
+    let mut finishing = Vec::new();
     let mut finished_encoders = ComputeTaskPool::get().scope(|scope| {
         for (index, command) in commands.into_iter().enumerate() {
             match command {
                 PendingCommandBuffer::Buffer(command_buffer) => {
                     command_buffers.push((index, command_buffer));
                 }
+                PendingCommandBuffer::Finishing(task) => finishing.push((index, task)),
                 PendingCommandBuffer::Encoder {
                     encoder,
                     #[cfg(feature = "trace")]
@@ -141,6 +146,13 @@ fn finish_parallel(
     });
 
     command_buffers.append(&mut finished_encoders);
+    // emm: awaited here, not in the scope, where this thread would run the pool's other tasks while it
+    // waits (measured on Streets: 3 to 5 points of FPS less); a finishing task needs another thread.
+    command_buffers.extend(
+        finishing
+            .into_iter()
+            .map(|(index, task)| (index, block_on(task))),
+    );
     command_buffers.sort_unstable_by_key(|(index, _)| *index);
     command_buffers
         .into_iter()
@@ -286,6 +298,62 @@ impl<'w, 's> RenderContext<'w, 's> {
             .0
             .commands
             .push(PendingCommandBuffer::Buffer(command_buffer));
+    }
+
+    /// emm: adds a recorded command encoder, in order, to be finished and submitted later.
+    pub fn add_command_encoder(&mut self, encoder: CommandEncoder) {
+        self.state.flush_encoder();
+        self.state.0.commands.push(PendingCommandBuffer::Encoder {
+            encoder,
+            #[cfg(feature = "trace")]
+            name: self.system_name.as_str().to_owned().into(),
+        });
+    }
+}
+
+/// emm: a system's encoders are finished on the compute pool from the moment the system ends, where
+/// Bevy leaves them to the one barrier of [`PendingCommandBuffers::finish`] after the whole graph
+/// has run. The graph's systems are chained, so finishing on the system's own thread would put every
+/// finish on that chain (measured: Streets -8 to -15%); a task of its own leaves the chain at once, the
+/// finish overlaps the systems after it, and the barrier waits only for what is still running. The
+/// buffers keep their order in the system's commands, so the submission is the same.
+#[cfg(not(target_arch = "wasm32"))]
+impl Drop for RenderContext<'_, '_> {
+    fn drop(&mut self) {
+        let inner = &mut *self.state.0;
+        inner.flush_encoder();
+        if !inner
+            .commands
+            .iter()
+            .any(|command| matches!(command, PendingCommandBuffer::Encoder { .. }))
+        {
+            return;
+        }
+        let pool = ComputeTaskPool::get();
+        // `finish` blocks on these, which a pool of one thread could not run meanwhile.
+        if pool.thread_num() < 2 {
+            return;
+        }
+        #[cfg(feature = "trace")]
+        let name = self.system_name.as_str().to_owned();
+        let inner = &mut *self.state.0;
+        let commands = core::mem::take(&mut inner.commands);
+        inner.commands = commands
+            .into_iter()
+            .map(|command| match command {
+                PendingCommandBuffer::Encoder { encoder, .. } => {
+                    #[cfg(feature = "trace")]
+                    let name = name.clone();
+                    PendingCommandBuffer::Finishing(pool.spawn(async move {
+                        #[cfg(feature = "trace")]
+                        let _span =
+                            info_span!("finish_command_buffer", system = name.as_str()).entered();
+                        encoder.finish()
+                    }))
+                }
+                other => other,
+            })
+            .collect();
     }
 }
 

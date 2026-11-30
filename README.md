@@ -47,6 +47,20 @@ unmarked. Licensed as upstream: MIT or Apache-2.0 (`LICENSE-MIT`,
   slices read the table directly, so that debug builds don't pay the assertion's four lookups a
   slice. Allocations staged through `MeshAllocator`'s `DerefMut` to the slab allocator bypass the
   table: nothing does that in Bevy or ExtractMeMaybe.
+- A system's command encoders are finished on the `ComputeTaskPool` from the moment the system
+  ends (`impl Drop for RenderContext`), not all at once in `PendingCommandBuffers::finish` after
+  the whole graph has run: each pending encoder becomes a `PendingCommandBuffer::Finishing` task,
+  and `finish` blocks on them after its scope, so the buffers keep their order and the submission is
+  the same. A pool of fewer than two threads leaves the encoders for `finish`'s scope, as before. wgpu defers a render pass's encoding to `CommandEncoder::finish`, and the graph's systems
+  are chained, so a finish on the system's own thread (tried first) lengthened the chain: Streets
+  -8 to -15% FPS. A task of its own leaves the chain at once and the finish overlaps the systems
+  after it; `finish` then waits only for what is still running. `RenderContext::add_command_encoder`
+  hands an unfinished encoder over in order, for a system that records on the pool, as ExtractMeMaybe's
+  transparent pass does. With that pass recording every run on the pool, Streets gained 9.5, 11.2
+  and 7.0% FPS (wide, indoor, shadow), Customs 5.9, 8.6 and 0.3%, Factory 6.6, 3.2 and 1.3%, and the
+  frames changed no more than a base build's own runs do.
+  [ExtractMeMaybe#919](https://github.com/smashedbanan/ExtractMeMaybe/issues/919) has the
+  measurements.
 - `.cargo-ok` is not tracked. The first commit carried it from the unpacked package, but it is not
   part of the published crate: it is cargo's mark of a finished unpack, which cargo writes into its
   own checkout of this repo.
