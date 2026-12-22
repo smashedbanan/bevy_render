@@ -69,8 +69,8 @@ unmarked. Licensed as upstream: MIT or Apache-2.0 (`LICENSE-MIT`,
 ## Backports from upstream main
 
 Commits from bevyengine/bevy `main` after the 0.20 branch, each applied to this crate with
-`git format-patch --relative=crates/bevy_render` and `git am`, its upstream author kept. None
-needed a change to apply or build on 0.20.1.
+`git format-patch --relative=crates/bevy_render` and `git am`, its upstream author kept. Only
+bevyengine/bevy#25708 needed a change for 0.20.1 (below).
 
 - bevyengine/bevy#25816 (`7c82c4c2`): `DirtySpecializations` finds last frame's pending
   specialisations and queueings by main entity among this frame's visible entities. 0.20.1 kept
@@ -85,4 +85,8 @@ needed a change to apply or build on 0.20.1.
   upstream yet): `DirtySortKeys` holds the entities whose `GlobalTransform` changed this frame, and
   `SortedRenderPhase::get_main_mut` finds a retained item by its main entity. smashedbanan/bevy_pbr
   has the other half, which moves the sort centre of a transparent mesh that moved, and lists the
-  moved meshes without `extract_dirty_sort_keys`' scan of every mesh.
+  moved meshes without `extract_dirty_sort_keys`' scan of every mesh. The backport also takes one
+  line of bevyengine/bevy#26020 (`05afffdd`), in `render_resource/atomic_pod.rs`: `impl_atomic_pod`
+  accepts a trailing comma after a field's setter, which the backport's `bevy_pbr` half writes and
+  doesn't build without. Its `bevy_sprite_render` half, the same fix for `Transparent2d`, is not
+  taken: that crate isn't forked, and ExtractMeMaybe draws no 2D meshes.
