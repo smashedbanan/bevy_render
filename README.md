@@ -5,7 +5,7 @@ The `bevy_render` 0.20.1 package as published on crates.io (upstream
 `a0577b5c6a7b208719dd761c5c6a7a539e472a97`, path `crates/bevy_render`; see `.cargo_vcs_info.json`),
 with this README in place of Bevy's, as the first commit, so that a `[patch.crates-io]` entry takes
 its dependencies from crates.io as the published crate does. The commits after it are the changes,
-each marked `emm:` in the source, and one fix from upstream `main`, as upstream wrote it and
+each marked `emm:` in the source, and fixes from upstream `main`, as upstream wrote them and
 unmarked. Licensed as upstream: MIT or Apache-2.0 (`LICENSE-MIT`,
 `LICENSE-APACHE`).
 
@@ -81,3 +81,9 @@ needed a change to apply or build on 0.20.1.
 - bevyengine/bevy#26473 (`ea068131`, its `maths.wesl` half): `pow5`, a `pow(x, 5.0)` that takes a
   negative `x`, which smashedbanan/bevy_pbr's Schlick Fresnel calls; the rest of the commit is
   there.
+- bevyengine/bevy#25708 (`a4caf9f0`, as its 0.20 backport bevyengine/bevy#27126 has it, not merged
+  upstream yet): `DirtySortKeys` holds the entities whose `GlobalTransform` changed this frame, and
+  `SortedRenderPhase::get_main_mut` finds a retained item by its main entity. smashedbanan/bevy_pbr
+  has the other half, which moves the sort centre of a transparent mesh that moved. One change of
+  ours on top, marked `emm:`: `extract_dirty_sort_keys` scans for the moved entities on every thread,
+  where upstream scans every mesh on one.
