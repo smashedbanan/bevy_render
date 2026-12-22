@@ -84,6 +84,5 @@ needed a change to apply or build on 0.20.1.
 - bevyengine/bevy#25708 (`a4caf9f0`, as its 0.20 backport bevyengine/bevy#27126 has it, not merged
   upstream yet): `DirtySortKeys` holds the entities whose `GlobalTransform` changed this frame, and
   `SortedRenderPhase::get_main_mut` finds a retained item by its main entity. smashedbanan/bevy_pbr
-  has the other half, which moves the sort centre of a transparent mesh that moved. One change of
-  ours on top, marked `emm:`: `extract_dirty_sort_keys` scans for the moved entities on every thread,
-  where upstream scans every mesh on one.
+  has the other half, which moves the sort centre of a transparent mesh that moved, and lists the
+  moved meshes without `extract_dirty_sort_keys`' scan of every mesh.

@@ -40,7 +40,7 @@ use bevy_ecs::{
     reflect::ReflectComponent,
     resource::Resource,
     schedule::{InternedScheduleLabel, IntoScheduleConfigs, ScheduleLabel, SystemSet},
-    system::{Commands, Local, Query, Res, ResMut},
+    system::{Commands, Query, Res, ResMut},
     world::DeferredWorld,
 };
 use bevy_image::Image;
@@ -50,7 +50,6 @@ use bevy_math::{uvec2, vec2, Mat4, URect, UVec2, UVec4, Vec2};
 use bevy_platform::collections::{HashMap, HashSet};
 use bevy_reflect::prelude::*;
 use bevy_transform::components::GlobalTransform;
-use bevy_utils::Parallel;
 use bevy_window::{PrimaryWindow, Window, WindowCreated, WindowResized, WindowScaleFactorChanged};
 use itertools::Either;
 use wgpu::TextureFormat;
@@ -1083,20 +1082,8 @@ pub struct DirtySortKeys(pub MainEntityHashSet);
 pub fn extract_dirty_sort_keys<C: Component>(
     mut dirty_sort_keys: ResMut<DirtySortKeys>,
     moved: Extract<Query<Entity, (With<C>, Changed<GlobalTransform>)>>,
-    mut moved_entities: Local<Parallel<Vec<Entity>>>,
 ) {
-    // emm: the change scan reads every mesh's ticks, a few hundred thousand on a big map, so it
-    // runs on every thread. The queues are drained in place, so they keep their capacity.
-    moved.par_iter().for_each_init(
-        || moved_entities.borrow_local_mut(),
-        |queue, entity| queue.push(entity),
-    );
-    dirty_sort_keys.extend(
-        moved_entities
-            .iter_mut()
-            .flat_map(|queue| queue.drain(..))
-            .map(MainEntity::from),
-    );
+    dirty_sort_keys.extend(moved.iter().map(MainEntity::from));
 }
 
 /// Empties [`DirtySortKeys`] at the end of the frame.
