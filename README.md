@@ -90,3 +90,8 @@ bevyengine/bevy#25708 needed a change for 0.20.1 (below).
   accepts a trailing comma after a field's setter, which the backport's `bevy_pbr` half writes and
   doesn't build without. Its `bevy_sprite_render` half, the same fix for `Transparent2d`, is not
   taken: that crate isn't forked, and ExtractMeMaybe draws no 2D meshes.
+- bevyengine/bevy#26095 (`9f671713`, its `bevy_render` half): `clear_scene_unpacking_buffers` drops
+  every view's bin unpacking jobs with the metadata they index into. 0.20.1 cleared a view's jobs
+  only as it wrote new ones, so a view that stopped drawing a phase, as a camera does once its
+  prepass is taken off, kept its last jobs and ran them each frame on other jobs' metadata.
+  smashedbanan/bevy_pbr has the other half, which clears the bind groups made for the jobs.
